@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import re
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -149,20 +150,68 @@ def _summary_instructions(date_text, *, partial=False, part_number=1, part_count
 """.strip()
 
 
+def _safe_error_detail(raw_body):
+    """Extract a short provider error without echoing credentials or reports."""
+    try:
+        body = raw_body.decode("utf-8", errors="replace").strip()
+    except AttributeError:
+        return ""
+
+    detail = ""
+    try:
+        parsed = json.loads(body)
+    except (TypeError, ValueError):
+        # Cloudflare's Groq edge block is plain text such as
+        # "error code: 1010"; that code is useful and contains no user data.
+        match = re.search(r"error code:\s*(\d+)", body, flags=re.IGNORECASE)
+        if match:
+            detail = f"error code {match.group(1)}"
+    else:
+        error = parsed.get("error") if isinstance(parsed, dict) else None
+        if isinstance(error, dict):
+            parts = []
+            for key in ("code", "status", "type"):
+                value = error.get(key)
+                if value not in (None, ""):
+                    parts.append(str(value))
+            message = str(error.get("message") or "").strip()
+            if message:
+                parts.append(message)
+            detail = " - ".join(parts)
+        elif isinstance(error, str):
+            detail = error
+
+    # Defence in depth: never surface a credential-shaped value, even if a
+    # provider unexpectedly echoes one in an error message.
+    detail = re.sub(
+        r"(?i)(bearer\s+|gsk_|AIza)[A-Za-z0-9._\-]+",
+        r"\1[redacted]",
+        detail,
+    )
+    detail = " ".join(detail.split())
+    return detail[:240]
+
+
 def _post_json(url, headers, payload):
     request = urllib.request.Request(
         url,
         data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json", **headers},
+        headers={
+            "Content-Type": "application/json",
+            # Groq is behind Cloudflare, which can reject urllib's default
+            # Python-urllib User-Agent with HTTP 403 / error 1010.
+            "User-Agent": "office-report-bot/2.2",
+            **headers,
+        },
         method="POST",
     )
     try:
         with urllib.request.urlopen(request, timeout=AI_TIMEOUT_SECONDS) as response:
             return json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        # Do not log or return the response body: provider errors can echo
-        # request details, and the user only needs the status/provider.
-        raise SummaryError(f"AI service returned HTTP {exc.code}") from None
+        detail = _safe_error_detail(exc.read())
+        suffix = f": {detail}" if detail else ""
+        raise SummaryError(f"AI service returned HTTP {exc.code}{suffix}") from None
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         raise SummaryError(f"AI service connection failed: {exc.__class__.__name__}") from None
     except (UnicodeDecodeError, json.JSONDecodeError):
@@ -197,10 +246,7 @@ def _call_groq(prompt):
     return text
 
 
-def _call_gemini(prompt):
-    if not GEMINI_API_KEY:
-        raise SummaryError("GEMINI_API_KEY is not set in Railway Variables")
-
+def _call_gemini_once(prompt, max_output_tokens):
     model = provider_model("gemini")
     encoded_model = urllib.parse.quote(model, safe="")
     result = _post_json(
@@ -213,21 +259,56 @@ def _call_gemini(prompt):
             "contents": [{"role": "user", "parts": [{"text": prompt}]}],
             "generationConfig": {
                 "temperature": 0.2,
-                "maxOutputTokens": 1800,
+                # Gemini's output cap includes thinking tokens. Low thinking
+                # plus a larger cap prevents an empty visible summary.
+                "maxOutputTokens": max_output_tokens,
+                "thinkingConfig": {"thinkingLevel": "LOW"},
             },
         },
     )
-    try:
-        parts = result["candidates"][0]["content"]["parts"]
-        text = "".join(
-            part.get("text", "")
-            for part in parts
-            if isinstance(part, dict) and not part.get("thought")
-        ).strip()
-    except (KeyError, IndexError, TypeError, AttributeError):
-        raise SummaryError("Gemini returned no summary text") from None
+
+    candidate = {}
+    if isinstance(result, dict):
+        candidates = result.get("candidates") or []
+        if candidates and isinstance(candidates[0], dict):
+            candidate = candidates[0]
+
+    parts = []
+    content = candidate.get("content")
+    if isinstance(content, dict) and isinstance(content.get("parts"), list):
+        parts = content["parts"]
+    text = "".join(
+        part.get("text", "")
+        for part in parts
+        if isinstance(part, dict) and not part.get("thought")
+    ).strip()
+
+    finish_reason = str(candidate.get("finishReason") or "")
+    usage = result.get("usageMetadata") if isinstance(result, dict) else {}
+    if not isinstance(usage, dict):
+        usage = {}
+    return text, finish_reason, usage
+
+
+def _call_gemini(prompt):
+    if not GEMINI_API_KEY:
+        raise SummaryError("GEMINI_API_KEY is not set in Railway Variables")
+
+    text, finish_reason, usage = _call_gemini_once(prompt, 4096)
+    if not text and finish_reason == "MAX_TOKENS":
+        # One bounded retry with more room for thinking + visible text.
+        text, finish_reason, usage = _call_gemini_once(prompt, 8192)
+
     if not text:
-        raise SummaryError("Gemini returned an empty summary")
+        details = []
+        if finish_reason:
+            details.append(f"finishReason={finish_reason}")
+        if usage.get("thoughtsTokenCount") is not None:
+            details.append(f"thoughtsTokenCount={usage['thoughtsTokenCount']}")
+        if usage.get("candidatesTokenCount") is not None:
+            details.append(f"candidatesTokenCount={usage['candidatesTokenCount']}")
+        suffix = f" ({', '.join(details)})" if details else ""
+        raise SummaryError(f"Gemini returned an empty summary{suffix}")
     return text
 
 

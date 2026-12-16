@@ -1,77 +1,49 @@
-# Construction AI Bot — Phase 1
+# Construction AI Bot — Phase 2
 
-ဒီ Phase မှာ Telegram Group ထဲက စာသားများကို SQLite Database ထဲ မှတ်တမ်းတင်ပြီး Admin က `/report` နဲ့ `/stats` ခေါ်နိုင်ပါတယ်။ AI အနှစ်ချုပ်ခြင်းကို Phase 2 မှာ ထည့်သွင်းပါမယ်။
+Records text and photo/document captions from Telegram groups, provides the
+admin-only `/report` and `/stats` commands from Phase 1, and adds Burmese AI
+summaries:
 
-## 1. Telegram ပြင်ဆင်ခြင်း
+- `/summary` creates today's AI summary on demand (admin only), using
+  `AI_PROVIDER` (default `groq`).
+- `/summary_groq` and `/summary_gemini` test one provider explicitly.
+- `/summary_compare` sends Groq and Gemini summaries from the same snapshot
+  so their Burmese quality can be compared. Both API keys must be set.
+- The automatic 16:00 summary still uses only `AI_PROVIDER`; comparison
+  commands do not change the automatic provider.
+- The same summary is sent automatically every day at `SUMMARY_TIME`
+  (default `16:00`, `Asia/Yangon`) to `SUMMARY_RECIPIENT_IDS`.
+- If the bot restarts after the scheduled time, it sends that day's summary
+  after startup instead of skipping the day.
+- If the AI service is unavailable or its key is missing, the bot sends the
+  original chronological report instead of sending nothing.
+- Existing Phase 1 messages remain in the same database. Phase 2 only adds
+  summary-delivery tracking tables; no database reset or migration is needed.
 
-1. BotFather မှ Bot အသစ်ဖန်တီးပြီး Token ရယူပါ။
-2. Bot ကို Construction Team Group ထဲထည့်ပါ။
-3. Bot ကို Group Admin ပေးပါ၊ သို့မဟုတ် BotFather ရဲ့ `/setprivacy` မှာ Disable လုပ်ပြီး Bot ကို Group ထဲမှ ဖယ်/ပြန်ထည့်ပါ။
-4. Group ထဲမှာ Bot က စာများကို လက်ခံနိုင်ကြောင်း စမ်းသပ်ပါ။
-5. Management Group ကို နောက် Phase မှာ ချိတ်ဆက်ပါမယ်။
+## Required Railway variables
 
-**မှတ်ချက်:** Bot သည် ထည့်ထားသည့် Group မှ စာသားနှင့် caption များကိုသာ လက်ခံသည်။ Private chat များကို မဖတ်ပါ။
+- `BOT_TOKEN`
+- `ADMIN_IDS` — comma-separated Telegram user IDs allowed to use admin commands
+- AI keys for the providers you want to use:
+  - `GROQ_API_KEY` for Groq
+  - `GEMINI_API_KEY` for Gemini
+  - Set both keys to use `/summary_compare`.
 
-## 2. Local run
+Never put real tokens or API keys in GitHub or chat. Enter them only in
+Railway Variables.
 
-```bash
-python -m venv .venv
-# Windows:
-.venv\\Scripts\\activate
-# macOS/Linux:
-source .venv/bin/activate
+## Optional variables
 
-pip install -r requirements.txt
-```
+- `SUMMARY_RECIPIENT_IDS` — comma-separated Telegram user IDs for the automatic
+  summary. If omitted, `ADMIN_IDS` receive it. Set this to one ID if only one
+  person should receive it.
+- `SUMMARY_TIME=16:00`
+- `TIMEZONE=Asia/Yangon`
+- `DB_PATH=data/construction.db`
+- `GROQ_MODEL` — overrides Groq's default model (`qwen/qwen3.8-27b`).
+- `GEMINI_MODEL` — overrides Gemini's default model (`gemini-4-hydrogen`).
+- `AI_MODEL` — legacy override for the provider selected by `AI_PROVIDER`.
+- `AI_TIMEOUT_SECONDS=90`
 
-`.env.example` ကို `.env` အဖြစ် copy လုပ်ပြီး Token နှင့် Admin Telegram user ID ထည့်ပါ။ ကိုယ့် Telegram ID သိရန် Bot ကို Private Chat မှာ `/myid` ပို့ပါ။
-
-PowerShell မှာ environment variables သတ်မှတ်ရန် ဥပမာ:
-
-```powershell
-$env:BOT_TOKEN="YOUR_TOKEN"
-$env:ADMIN_IDS="123456789"
-$env:TIMEZONE="Asia/Yangon"
-python main.py
-```
-
-Linux/macOS:
-
-```bash
-export BOT_TOKEN="YOUR_TOKEN"
-export ADMIN_IDS="123456789"
-export TIMEZONE="Asia/Yangon"
-python main.py
-```
-
-## 3. Group ထဲမှာ စာရေးပုံ
-
-Site အမည်ကို တူညီတဲ့ tag နဲ့ ရေးပါ။
-
-- `#SiteA ဘိလပ်မြေ ၅၀ အိတ် လိုအပ်ပါတယ်။`
-- `#SiteB အလုပ်သမား ၃ ဦး လိုအပ်ပါတယ်။`
-- `#SiteC ရေမော်တာ ပြုပြင်ရန်လိုပါတယ်။`
-
-Tag မပါသည့် စာများလည်း သိမ်းဆည်းမည်ဖြစ်သော်လည်း AI ခွဲခြားရာတွင် Site မသိနိုင်သည့်အတွက် Phase 2 မှာ `Site မသတ်မှတ်ရသေး` အဖြစ် ပြမည်။
-
-## 4. Commands
-
-- `/start`
-- `/help`\n- `/myid` — ကိုယ့် Telegram user ID ကြည့်ရန်
-- `/report` — Admin သာ
-- `/stats` — Admin သာ
-
-Admin ID ကို `ADMIN_IDS` ထဲ comma ခွဲထည့်နိုင်သည်။
-
-## 5. Cloud deployment
-
-Cloud provider ရဲ့ Environment Variables/Secrets ထဲမှာ `BOT_TOKEN`, `ADMIN_IDS`, `TIMEZONE` ထည့်ပါ။ Persistent Disk/Volume ကို project ရဲ့ working directory မှာ mount လုပ်ပါ၊ သို့မဟုတ် `DB_PATH` ကို persistent volume လမ်းကြောင်းသို့ ပြောင်းပါ။ SQLite database ကို ephemeral filesystem ပေါ်မှာ မထားပါနဲ့။
-
-GitHub ထဲ `.env`၊ Bot Token၊ Database ဖိုင်တွေ မတင်ပါနဲ့။
-
-## 6. Phase 1 limitations
-
-- Text နှင့် media caption များသာ မှတ်တမ်းတင်သည်။
-- ဓာတ်ပုံထဲက စာ၊ PDF၊ Excel၊ voice message များကို မဖတ်သေးပါ။
-- AI အနှစ်ချုပ်၊ task extraction၊ site-wise dashboard၊ နေ့စဉ် auto report မပါသေးပါ။
-- `/report` သည် လက်ရှိ raw message digest ဖြစ်ပြီး AI report မဟုတ်သေးပါ။
+On Railway, keep the persistent volume mounted at `/app/data` so the SQLite
+database and summary-delivery records survive redeploys.

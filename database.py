@@ -53,6 +53,26 @@ def init_db():
                 updated_at TEXT DEFAULT CURRENT_TIMESTAMP
             )
         """)
+        # Phase 2 adds these tables only. Existing Phase 1 messages/tasks and
+        # their IDs are left exactly as they are.
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS summary_runs (
+                summary_date TEXT PRIMARY KEY,
+                status TEXT NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                last_attempt_at TEXT,
+                sent_at TEXT,
+                error TEXT
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS summary_deliveries (
+                summary_date TEXT NOT NULL,
+                recipient_id INTEGER NOT NULL,
+                sent_at TEXT,
+                PRIMARY KEY (summary_date, recipient_id)
+            )
+        """)
         conn.commit()
 
 
@@ -97,3 +117,95 @@ def get_stats(start_time, end_time):
             WHERE message_time >= ? AND message_time <= ?
         """, (start_time, end_time)).fetchone()
     return row["total"], row["people"]
+
+
+def claim_summary_run(summary_date, now_iso, retry_before_iso, max_attempts=3):
+    """
+    Claim today's automatic summary so restarts do not send it repeatedly.
+
+    Returns True when this process should generate/send it now. A failed run
+    can be retried after retry_before_iso, up to max_attempts. A run left in
+    'sending' by a crash can also be claimed again after that time.
+    """
+    with closing(get_connection()) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT status, attempts, last_attempt_at FROM summary_runs WHERE summary_date = ?",
+            (summary_date,),
+        ).fetchone()
+
+        if row is None:
+            conn.execute(
+                """
+                INSERT INTO summary_runs (
+                    summary_date, status, attempts, last_attempt_at, error
+                ) VALUES (?, 'sending', 1, ?, NULL)
+                """,
+                (summary_date, now_iso),
+            )
+            conn.commit()
+            return True
+
+        if row["status"] == "sent" or row["attempts"] >= max_attempts:
+            conn.commit()
+            return False
+
+        if row["last_attempt_at"] and row["last_attempt_at"] > retry_before_iso:
+            conn.commit()
+            return False
+
+        conn.execute(
+            """
+            UPDATE summary_runs
+            SET status = 'sending', attempts = attempts + 1,
+                last_attempt_at = ?, error = NULL
+            WHERE summary_date = ?
+            """,
+            (now_iso, summary_date),
+        )
+        conn.commit()
+        return True
+
+
+def summary_recipient_already_sent(summary_date, recipient_id):
+    with closing(get_connection()) as conn:
+        row = conn.execute(
+            """
+            SELECT sent_at FROM summary_deliveries
+            WHERE summary_date = ? AND recipient_id = ?
+            """,
+            (summary_date, recipient_id),
+        ).fetchone()
+    return bool(row and row["sent_at"])
+
+
+def mark_summary_recipient_sent(summary_date, recipient_id, sent_at_iso):
+    with closing(get_connection()) as conn:
+        conn.execute(
+            """
+            INSERT INTO summary_deliveries (summary_date, recipient_id, sent_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(summary_date, recipient_id)
+            DO UPDATE SET sent_at = excluded.sent_at
+            """,
+            (summary_date, recipient_id, sent_at_iso),
+        )
+        conn.commit()
+
+
+def finish_summary_run(summary_date, success, now_iso, error=None):
+    with closing(get_connection()) as conn:
+        conn.execute(
+            """
+            UPDATE summary_runs
+            SET status = ?, sent_at = ?, error = ?
+            WHERE summary_date = ?
+            """,
+            (
+                "sent" if success else "failed",
+                now_iso if success else None,
+                None if success else (str(error)[:500] if error else "Unknown error"),
+                summary_date,
+            ),
+        )
+        conn.commit()

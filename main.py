@@ -15,6 +15,9 @@ logging.basicConfig(
     level=logging.INFO
 )
 logger = logging.getLogger(__name__)
+# httpx logs full Telegram API URLs at INFO level, including the bot token.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 TZ = ZoneInfo(TIMEZONE)
 
 
